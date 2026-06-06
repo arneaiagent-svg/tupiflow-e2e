@@ -64,6 +64,65 @@ export async function requirePluginInstalled(
   }
 }
 
+/** Parse "1.2.3" (ignoring any -prerelease/+build) into [major, minor, patch]. */
+function parseSemver(v: string): [number, number, number] {
+  const core = v.trim().replace(/^v/, "").split(/[-+]/)[0];
+  const [maj, min, pat] = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  return [maj, min, pat];
+}
+
+/** Semver core comparison: is `a` >= `b`? */
+function semverGte(a: string, b: string): boolean {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) {
+      return pa[i] > pb[i];
+    }
+  }
+  return true;
+}
+
+/**
+ * The INSTALLED plugin is at least `minVersion` (read from GET /api/plugins
+ * registry.version). Guards against running against a stale bundle that
+ * predates a required fix — the e2e attaches to the deployed build, so source
+ * being newer is irrelevant until it's rebuilt + reinstalled.
+ */
+export async function requirePluginVersion(
+  page: Page,
+  name: string,
+  minVersion: string
+): Promise<void> {
+  const res = await page.request.get("/api/plugins");
+  if (!res.ok()) {
+    throw new Error(
+      `GET /api/plugins failed (${res.status()}); cannot verify "${name}" version.`
+    );
+  }
+  const body = (await res.json()) as PluginsResponse;
+  const plugin = body.plugins?.find(
+    (p) => p.type === name || p.registry?.name === name
+  );
+  if (!plugin) {
+    throw new Error(
+      `Plugin "${name}" is NOT installed; cannot verify version >= ${minVersion}.`
+    );
+  }
+  const version = plugin.registry?.version;
+  if (!version) {
+    throw new Error(
+      `Plugin "${name}" exposes no registry.version in GET /api/plugins; cannot verify >= ${minVersion}.`
+    );
+  }
+  if (!semverGte(version, minVersion)) {
+    throw new Error(
+      `Plugin "${name}" is v${version}, but the specs require >= ${minVersion}. ` +
+        "Rebuild + reinstall the newer bundle into the deployment, then re-run."
+    );
+  }
+}
+
 /** A plugin action is registered AND configured (has its integration). */
 export async function requireToolConfigured(
   page: Page,

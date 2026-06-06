@@ -4,6 +4,7 @@ import {
   check,
   requireConnection,
   requirePluginInstalled,
+  requirePluginVersion,
   requireRoute,
   requireSession,
   requireTelemetry,
@@ -11,6 +12,15 @@ import {
 } from "./helpers/preflight.ts";
 
 const PLUGINS = ["kanban", "telemetry", "memory", "whatsapp", "telegram"];
+
+// Minimum INSTALLED plugin versions the specs depend on (a bundle that ships a
+// required fix). Black-box: these mirror plugin source versions but are asserted
+// against the DEPLOYED build via GET /api/plugins, so a stale deployment is
+// caught here instead of failing mysteriously mid-test. Add an entry whenever a
+// spec starts relying on behaviour from a specific plugin version.
+const PLUGIN_MIN_VERSIONS: Record<string, string> = {
+  memory: "0.6.1", // awaits api.db.client(); older bundles fail save/search
+};
 
 // Readiness report — run this FIRST, before any real (especially human-in-the-
 // loop) e2e. It checks every prerequisite in one pass and reports PASS/FAIL per
@@ -30,6 +40,13 @@ test("e2e prerequisites", async ({ page }) => {
   for (const name of PLUGINS) {
     await check(`plugin installed + enabled: ${name}`, () =>
       requirePluginInstalled(page, name)
+    );
+  }
+
+  // Is the INSTALLED bundle new enough for the specs that depend on it?
+  for (const [name, min] of Object.entries(PLUGIN_MIN_VERSIONS)) {
+    await check(`plugin version >= ${min}: ${name}`, () =>
+      requirePluginVersion(page, name, min)
     );
   }
 

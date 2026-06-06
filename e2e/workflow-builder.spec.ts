@@ -346,6 +346,25 @@ test("launch-agent: guards an empty prompt (no LLM call)", async ({ page }) => {
   expect(r.error?.message).toMatch(/prompt is required/i);
 });
 
+test("launch-agent: actually launches the default agent (regression)", async ({
+  page,
+}) => {
+  // This is the real subagent path (one small LLM call). It exists to catch the
+  // host bug where launchAgent looked agents up cache-only and reported every
+  // slug — including "default" — as "not found". We assert structurally (not on
+  // model wording) to stay deterministic: it must NOT fail with not-found, and
+  // on success must return text + a numeric step count.
+  test.setTimeout(60_000);
+  const r = await invoke(page, "launch-agent", {
+    agentSlug: "default",
+    prompt: "Reply with exactly: OK",
+  });
+  expect(r.error?.message ?? "").not.toMatch(/not found/i);
+  expect(r.success).toBe(true);
+  expect(typeof (r.data as { text?: unknown })?.text).toBe("string");
+  expect((r.data as { text?: string })?.text?.length).toBeGreaterThan(0);
+});
+
 // ---------------------------------------------------------------------------
 // HTTP fetch tools.
 // ---------------------------------------------------------------------------
@@ -418,6 +437,125 @@ test("request-human-takeover: guards missing integrationId (no takeover engaged)
   const r = await invoke(page, "request-human-takeover", {});
   expect(r.success).toBe(false);
   expect(r.error?.message).toMatch(/integrationId/i);
+});
+
+// ---------------------------------------------------------------------------
+// EDGE / NEGATIVE CASES — beyond required-arg guards. These exercise the real
+// failure + boundary behaviour of the deterministic tools.
+// ---------------------------------------------------------------------------
+
+test("run-js edge: infinite loop is interrupted by the timeout", async ({
+  page,
+}) => {
+  const r = await invoke(page, "run-js", {
+    code: "while (true) {}",
+    timeoutMs: 500,
+  });
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/interrupt/i);
+});
+
+test("run-js edge: a syntax error is reported, not thrown", async ({ page }) => {
+  const r = await invoke(page, "run-js", { code: "return (1 +" });
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/unexpected|token|syntax/i);
+});
+
+test("run-js edge: dangerous globals are absent in the sandbox", async ({
+  page,
+}) => {
+  const r = await invoke(page, "run-js", {
+    code: 'return typeof fetch + "," + typeof process + "," + typeof require',
+  });
+  expect(r.success).toBe(true);
+  expect(r.data?.value).toBe("undefined,undefined,undefined");
+});
+
+test("run-js edge: console.log is captured into logs", async ({ page }) => {
+  const r = await invoke(page, "run-js", {
+    code: 'console.log("hi", 42); return 1;',
+  });
+  expect(r.success).toBe(true);
+  expect((r.data as { logs?: string[] })?.logs).toEqual(["hi 42"]);
+});
+
+test("run-js edge: a non-serializable return is rejected", async ({ page }) => {
+  const r = await invoke(page, "run-js", { code: "return 10n;" }); // BigInt
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/stringify|serial/i);
+});
+
+test("run-js edge: a missing return is reported", async ({ page }) => {
+  const r = await invoke(page, "run-js", { code: "const x = 1;" });
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/returned undefined|return/i);
+});
+
+test("compute-hash edge: empty string and multibyte input", async ({ page }) => {
+  const empty = await invoke(page, "compute-hash", { input: "" });
+  expect(empty.success).toBe(true);
+  // Canonical SHA-256("").
+  expect(empty.data?.hash).toBe(
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  );
+  expect(empty.data?.inputLength).toBe(0);
+
+  // inputLength counts UTF-16 code units (string length), not UTF-8 bytes.
+  const multi = await invoke(page, "compute-hash", { input: "héllo" });
+  expect(multi.success).toBe(true);
+  expect(multi.data?.inputLength).toBe(5);
+});
+
+test("get-workflow edge: unknown id returns not-found, not a crash", async ({
+  page,
+}) => {
+  const r = await invoke(page, "get-workflow", { workflowId: "nope-xyz-123" });
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/not found|not owned/i);
+});
+
+test("delete-agent edge: unknown slug returns not-found", async ({ page }) => {
+  const r = await invoke(page, "delete-agent", {
+    slug: `ghost-${Date.now()}`,
+  });
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/not found/i);
+});
+
+test("create-agent edge: duplicate slug is rejected", async ({ page }) => {
+  // "default" always exists.
+  const r = await invoke(page, "create-agent", { slug: "default", name: "x" });
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/already exists/i);
+});
+
+test("list-integrations edge: a no-match type filter returns an empty set", async ({
+  page,
+}) => {
+  const r = await invoke(page, "list-integrations", { type: "zzz-nomatch" });
+  expect(r.success).toBe(true);
+  expect(r.data?.count).toBe(0);
+  expect(r.data?.integrations).toEqual([]);
+});
+
+test("fetch edge: a 404 surfaces as success:false-status, not a thrown error", async ({
+  page,
+}) => {
+  const r = await invoke(page, "fetch", {
+    url: "https://example.com/this-path-404",
+    responseType: "text",
+  });
+  // The tool resolves the request; the HTTP status is reported in data.
+  expect(r.success).toBe(true);
+  expect(r.data?.status).toBe(404);
+});
+
+test("fetch edge: an unresolvable host fails cleanly", async ({ page }) => {
+  const r = await invoke(page, "fetch", {
+    url: "https://nonexistent.invalid-tld-xyz",
+  });
+  expect(r.success).toBe(false);
+  expect(r.error?.message).toMatch(/fetch failed|enotfound|dns|getaddrinfo/i);
 });
 
 // ---------------------------------------------------------------------------

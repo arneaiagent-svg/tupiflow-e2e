@@ -1,0 +1,22 @@
+{
+  "name": "tupiflow-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.33.2",
+  "description": "End-to-end tests for tupiflow plugins, run against a running deployment.",
+  "scripts": {
+    "e2e:install": "playwright install chromium",
+    "test": "playwright test",
+    "test:e2e": "playwright test",
+    "test:e2e:preflight": "playwright test --project=preflight",
+    "test:e2e:auto": "playwright test --project=automated",
+    "test:e2e:hybrid": "playwright test --project=hybrid",
+    "test:e2e:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.59.1",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.6.0"
+  }
+}

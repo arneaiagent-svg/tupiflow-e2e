@@ -49,7 +49,7 @@ export default defineConfig({
     {
       // Fully automated UI/tool tests.
       name: "automated",
-      testMatch: /(kanban|telemetry|memory)(-agent)?\.spec\.ts/,
+      testMatch: /(kanban|telemetry|memory|workflow-builder)(-agent)?\.spec\.ts/,
       dependencies: ["setup"],
       use: { ...devices["Desktop Chrome"], storageState: adminState },
     },

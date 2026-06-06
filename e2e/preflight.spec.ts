@@ -11,7 +11,14 @@ import {
   requireToolConfigured,
 } from "./helpers/preflight.ts";
 
-const PLUGINS = ["kanban", "telemetry", "memory", "whatsapp", "telegram"];
+const PLUGINS = [
+  "kanban",
+  "telemetry",
+  "memory",
+  "whatsapp",
+  "telegram",
+  "workflow-builder",
+];
 
 // Minimum INSTALLED plugin versions the specs depend on (a bundle that ships a
 // required fix). Black-box: these mirror plugin source versions but are asserted
@@ -20,6 +27,7 @@ const PLUGINS = ["kanban", "telemetry", "memory", "whatsapp", "telegram"];
 // spec starts relying on behaviour from a specific plugin version.
 const PLUGIN_MIN_VERSIONS: Record<string, string> = {
   memory: "0.6.1", // awaits api.db.client(); older bundles fail save/search
+  "workflow-builder": "1.4.1", // drops nonexistent kb_collection_ids col; <1.4.1 breaks update-agent
 };
 
 // Readiness report — run this FIRST, before any real (especially human-in-the-
@@ -63,6 +71,12 @@ test("e2e prerequisites", async ({ page }) => {
 
   await check("memory tools registered + configured", () =>
     requireToolConfigured(page, "memory/save-memory")
+  );
+
+  // workflow-builder actions need no integration binding, so a registered
+  // action button (no "not configured" gate) is the readiness signal.
+  await check("workflow-builder tools registered", () =>
+    requireToolConfigured(page, "workflow-builder/list-actions")
   );
 
   await check(`whatsapp connection "${env.whatsappConnection}" exists`, () =>

@@ -49,7 +49,8 @@ export default defineConfig({
     {
       // Fully automated UI/tool tests.
       name: "automated",
-      testMatch: /(kanban|telemetry|memory|workflow-builder)(-agent)?\.spec\.ts/,
+      testMatch:
+        /(kanban|telemetry|memory|workflow-builder)(-agent)?\.spec\.ts|telegram-(takeover|outbound-media)\.spec\.ts/,
       dependencies: ["setup"],
       use: { ...devices["Desktop Chrome"], storageState: adminState },
     },
@@ -57,7 +58,8 @@ export default defineConfig({
       // Hybrid: pauses for a real phone message, polls for the effect.
       // Headed so you can watch, and so the console prompts are obvious.
       name: "hybrid",
-      testMatch: /(whatsapp|telegram)\.spec\.ts/,
+      testMatch:
+        /(whatsapp|telegram)\.spec\.ts|telegram-(inbound-media|keywords|approval)\.spec\.ts/,
       dependencies: ["setup"],
       use: {
         ...devices["Desktop Chrome"],

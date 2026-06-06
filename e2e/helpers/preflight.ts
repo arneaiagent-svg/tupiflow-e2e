@@ -154,11 +154,26 @@ export async function requireConnection(
   opts: { running?: boolean } = {}
 ): Promise<void> {
   await page.goto("/connections");
+  // The connection rows render after an async fetch, so wait for the row rather
+  // than reading visibility on the bare load (isVisible() doesn't auto-retry).
   const row = page.locator("div", { hasText: name }).first();
-  if (!(await row.isVisible().catch(() => false))) {
+  if (
+    !(await row
+      .waitFor({ state: "visible", timeout: 15_000 })
+      .then(() => true)
+      .catch(() => false))
+  ) {
     throw new Error(`Connection "${name}" not found on /connections. Create it first.`);
   }
-  if (opts.running && !(await row.getByText(/running/i).isVisible().catch(() => false))) {
+  if (
+    opts.running &&
+    !(await row
+      .getByText(/running/i)
+      .first()
+      .waitFor({ state: "visible", timeout: 15_000 })
+      .then(() => true)
+      .catch(() => false))
+  ) {
     throw new Error(`Connection "${name}" exists but is not Running. Start it first.`);
   }
 }

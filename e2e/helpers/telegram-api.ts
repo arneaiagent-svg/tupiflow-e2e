@@ -1,0 +1,199 @@
+import { expect, type APIResponse, type Page } from "@playwright/test";
+
+// Thin black-box HTTP helpers for the Telegram chat-connection flows. Everything
+// goes through the authenticated `page.request` context (admin storageState), so
+// these mirror exactly what the operator console calls — no source imports.
+
+export interface TelegramTarget {
+  integrationId: string;
+  threadId: string;
+  chatId: string | null;
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | Array<{ type: string; [k: string]: unknown }>;
+  source?: "ai" | "human" | null;
+  humanUserId?: string | null;
+  createdAt?: string;
+}
+
+/** Locate the Telegram connection + its first thread from GET /api/chat-connections. */
+export async function resolveTelegramTarget(page: Page): Promise<TelegramTarget> {
+  const res = await page.request.get("/api/chat-connections");
+  expect(res.ok(), "GET /api/chat-connections").toBeTruthy();
+  const body = await res.json();
+  const conn = (body.connections ?? []).find(
+    (c: { type?: string }) => c.type === "telegram"
+  );
+  if (!conn) throw new Error("No telegram connection on /api/chat-connections.");
+  const thread = (conn.threads ?? [])[0];
+  if (!thread) {
+    throw new Error(
+      "Telegram connection has no thread yet. DM the bot once so a thread exists."
+    );
+  }
+  return {
+    integrationId: conn.id,
+    threadId: thread.threadId,
+    chatId: thread.chatId ?? null,
+  };
+}
+
+export async function getThreadMeta(
+  page: Page,
+  t: TelegramTarget
+): Promise<{
+  humanControl: boolean;
+  takeoverSummary: string | null;
+  needsHumanReply: boolean;
+}> {
+  const res = await page.request.get(
+    `/api/chat-connections/${enc(t.integrationId)}/threads/${enc(t.threadId)}`
+  );
+  expect(res.ok(), "GET thread meta").toBeTruthy();
+  return res.json();
+}
+
+export async function getMessages(
+  page: Page,
+  t: TelegramTarget,
+  limit = 200
+): Promise<ChatMessage[]> {
+  const res = await page.request.get(
+    `/api/chat-connections/${enc(t.integrationId)}/threads/${enc(t.threadId)}/messages?limit=${limit}`
+  );
+  expect(res.ok(), "GET messages").toBeTruthy();
+  const body = await res.json();
+  return body.messages ?? [];
+}
+
+export function takeover(page: Page, t: TelegramTarget): Promise<APIResponse> {
+  return page.request.post(
+    `/api/chat-connections/${enc(t.integrationId)}/threads/${enc(t.threadId)}/takeover`,
+    { data: {} }
+  );
+}
+
+export function release(page: Page, t: TelegramTarget): Promise<APIResponse> {
+  return page.request.delete(
+    `/api/chat-connections/${enc(t.integrationId)}/threads/${enc(t.threadId)}/takeover`
+  );
+}
+
+/** Send a text reply as the human operator (requires the thread in takeover). */
+export function replyText(
+  page: Page,
+  t: TelegramTarget,
+  text: string
+): Promise<APIResponse> {
+  return page.request.post(
+    `/api/chat-connections/${enc(t.integrationId)}/threads/${enc(t.threadId)}/reply`,
+    { data: { text } }
+  );
+}
+
+/** Send a file reply as the human operator (multipart). */
+export function replyFile(
+  page: Page,
+  t: TelegramTarget,
+  file: { name: string; mimeType: string; buffer: Buffer },
+  text = ""
+): Promise<APIResponse> {
+  return page.request.post(
+    `/api/chat-connections/${enc(t.integrationId)}/threads/${enc(t.threadId)}/reply`,
+    { multipart: { text, file } }
+  );
+}
+
+export interface ConnectionSettings {
+  allowedAttachmentMimeTypes: string[] | null;
+  triggerKeywords?: string[];
+  humanTakeoverDisabled?: boolean;
+  takeoverAckMessage?: string | null;
+  takeoverReleaseMessage?: string | null;
+}
+
+export async function getSettings(
+  page: Page,
+  integrationId: string
+): Promise<ConnectionSettings> {
+  const res = await page.request.get(
+    `/api/connections/${enc(integrationId)}/settings`
+  );
+  expect(res.ok(), "GET connection settings").toBeTruthy();
+  return res.json();
+}
+
+export async function updateSettings(
+  page: Page,
+  integrationId: string,
+  patch: Partial<ConnectionSettings>
+): Promise<ConnectionSettings> {
+  const res = await page.request.put(
+    `/api/connections/${enc(integrationId)}/settings`,
+    { data: patch }
+  );
+  expect(res.ok(), `PUT connection settings: ${await safeBody(res)}`).toBeTruthy();
+  return res.json();
+}
+
+export interface AgentToolConfig {
+  actionId: string;
+  enabled: boolean;
+  requireApproval?: boolean;
+  integrationId?: string;
+}
+
+export async function getAgent(
+  page: Page,
+  slug: string
+): Promise<{ slug: string; tools: AgentToolConfig[] } | null> {
+  const res = await page.request.get(`/api/agents/${enc(slug)}`);
+  if (res.status() === 404) return null;
+  expect(res.ok(), "GET agent").toBeTruthy();
+  return res.json();
+}
+
+export async function setAgentTools(
+  page: Page,
+  slug: string,
+  tools: AgentToolConfig[]
+): Promise<void> {
+  const res = await page.request.put(`/api/agents/${enc(slug)}/tools`, {
+    data: { tools },
+  });
+  expect(res.ok(), `PUT agent tools: ${await safeBody(res)}`).toBeTruthy();
+}
+
+/** Flatten a message's content to plain text (drops non-text parts). */
+export function contentText(content: ChatMessage["content"]): string {
+  if (typeof content === "string") return content;
+  return content
+    .map((p) => {
+      const text = (p as { text?: unknown }).text;
+      return p.type === "text" && typeof text === "string" ? text : "";
+    })
+    .join(" ");
+}
+
+/** True if a message carries a non-text (image/file) attachment part. */
+export function hasAttachmentPart(
+  content: ChatMessage["content"],
+  partType?: "image" | "file"
+): boolean {
+  if (typeof content === "string") return false;
+  return content.some((p) =>
+    partType ? p.type === partType : p.type === "image" || p.type === "file"
+  );
+}
+
+const enc = encodeURIComponent;
+
+async function safeBody(res: APIResponse): Promise<string> {
+  try {
+    return (await res.text()).slice(0, 200);
+  } catch {
+    return `status ${res.status()}`;
+  }
+}

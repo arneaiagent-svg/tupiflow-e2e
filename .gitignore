@@ -7,3 +7,4 @@ blob-report/
 playwright/.cache/
 .DS_Store
 *.log
+.claude-profile

@@ -35,8 +35,21 @@ async function openTool(page: import("@playwright/test").Page, actionId: string)
         "with an embedding provider first (/connections), then re-run."
     );
   }
-  // NOTE: assumes a single memory integration (auto-bound). If you have several,
-  // add an IntegrationSelector click here to pick one.
+
+  // KNOWN HOST BUG (deployed build): the /tools page sends `integrationId` as a
+  // TOP-LEVEL field on POST /api/tools/test (the host OVERWRITES any
+  // integrationId inside the input JSON — backend routes/tools.ts:252). That
+  // field comes from the "Connection (integration)" selector, which is supposed
+  // to auto-bind the only integration. But tool-registry-client.tsx resets
+  // integrationId="" on tool-select AFTER IntegrationSelector's auto-select
+  // effect runs (warm integrations cache => child effect fires first, parent
+  // clobbers it, child never retries because `value` stayed ""). The single-
+  // integration field still renders its green check unconditionally, so the UI
+  // LOOKS bound while integrationId is empty -> handler returns
+  // "integrationId is required." There is no UI affordance to set it manually,
+  // so this spec cannot pass until the host is fixed + redeployed.
+  //
+  // NOTE: assumes a single memory integration. With several, add a row click.
 }
 
 async function runTest(page: import("@playwright/test").Page, input: object) {

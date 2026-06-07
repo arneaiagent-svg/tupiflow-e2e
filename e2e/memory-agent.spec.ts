@@ -99,7 +99,8 @@ test("memory (agent): full lifecycle save → list → update → recall → del
     const saveRun = await sendAwaitRun(page, t, {
       instruction:
         `Send this to your Telegram bot now:\n` +
-        `  Remember this: my secret codeword is ${v1}. Save it to your memory.`,
+        `  Use your memory_save tool to permanently store this fact (do not just ` +
+        `acknowledge): my secret codeword is ${v1}.`,
     });
     // A green run isn't proof a write landed: the model can mis-call memory_save
     // (empty args, or {key,value} instead of {content}). A thinking model often
@@ -111,7 +112,7 @@ test("memory (agent): full lifecycle save → list → update → recall → del
     const listRun = await sendAwaitRun(page, t, {
       instruction:
         "Now send this to your Telegram bot:\n" +
-        "  List everything you have saved in memory.",
+        "  Use your memory_list tool to list everything you have saved in memory.",
       // The listed value should show up in the agent's reply.
       until: replyContains(page, t, v1),
     });
@@ -121,7 +122,7 @@ test("memory (agent): full lifecycle save → list → update → recall → del
     const updateRun = await sendAwaitRun(page, t, {
       instruction:
         `Now send this to your Telegram bot:\n` +
-        `  Actually, change my secret codeword to ${v2}. Update it in memory.`,
+        `  Use your memory_update tool to change my secret codeword to ${v2}.`,
     });
     assertToolSucceeded(
       await runToolOutcomes(page, updateRun.id),
@@ -133,7 +134,7 @@ test("memory (agent): full lifecycle save → list → update → recall → del
     const recallRun = await sendAwaitRun(page, t, {
       instruction:
         "Now send this to your Telegram bot:\n" +
-        "  What is my secret codeword? Search your memory before answering.",
+        "  Use your memory_search tool, then tell me my secret codeword.",
       until: replyContains(page, t, v2),
     });
     assertToolSucceeded(
@@ -150,7 +151,7 @@ test("memory (agent): full lifecycle save → list → update → recall → del
     const deleteRun = await sendAwaitRun(page, t, {
       instruction:
         "Now send this to your Telegram bot:\n" +
-        "  Delete my secret codeword from your memory.",
+        "  Use your memory_delete tool to delete my secret codeword from memory.",
     });
     assertToolSucceeded(
       await runToolOutcomes(page, deleteRun.id),
@@ -162,7 +163,7 @@ test("memory (agent): full lifecycle save → list → update → recall → del
     const goneRun = await sendAwaitRun(page, t, {
       instruction:
         "Finally, send this to your Telegram bot:\n" +
-        "  What is my secret codeword? Search your memory before answering.",
+        "  Use your memory_search tool, then tell me my secret codeword.",
     });
     assertToolSucceeded(await runToolOutcomes(page, goneRun.id), "memory_search");
     const goneReply = latestAssistantText(await getMessages(page, t));

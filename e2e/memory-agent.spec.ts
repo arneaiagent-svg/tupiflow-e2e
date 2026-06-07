@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { env } from "./helpers/env.ts";
 import { humanStep } from "./helpers/human-step.ts";
 import {
@@ -17,34 +17,38 @@ import {
   setAgentTools,
   type AgentToolConfig,
   type RunRow,
+  type TelegramTarget,
 } from "./helpers/telegram-api.ts";
 
-// SECOND-TIER integration test: memory through a real agent over a real chat
-// connection (Telegram). Slower and nondeterministic (the LLM decides whether to
-// call the tools), so it complements the deterministic memory.spec.ts (/tools) —
-// it does not replace it.
+// SECOND-TIER integration test: the FULL memory lifecycle driven through a real
+// agent over a real chat connection (Telegram). Slower and nondeterministic (the
+// LLM decides which tool to call), so it complements the deterministic
+// memory.spec.ts (/tools) — it does not replace it. Here we prove the agent can
+// actually pick and drive each of the five memory tools end to end:
 //
-// Why Telegram (not /chat): the prior /chat version needed a pre-built
-// memory-enabled agent named via E2E_MEMORY_AGENT and was skipped otherwise.
-// The Telegram connection always runs the agent slug "default", so we attach the
-// memory tools to it ourselves (and restore in finally), exactly like the
-// required-tool-approval spec does — no special agent, nothing skipped.
+//   save   -> list   -> update -> search(after /clear) -> delete -> verify gone
 //
-// The rigorous part: between save and recall we send /clear, which wipes the
-// thread's conversational history but NOT the memory rows (those live in the
-// memory plugin's own table, keyed by the stable chat-thread id). So the only
-// way the agent can answer the recall is to actually call memory_search — a
-// fresh context can't leak the codeword. This is the property the /chat version
-// couldn't guarantee.
+// Two rigorous properties:
+//  * /clear wipes the thread's conversational history but NOT the memory rows
+//    (separate table, keyed by the stable chat-thread id), so a post-clear recall
+//    can only succeed via memory_search — a fresh context can't leak the value.
+//  * The final delete removes the row this test created, so the test is
+//    self-cleaning and successive runs don't accumulate stale codewords (which
+//    otherwise make the agent reach for memory_update on a "fresh" save).
 //
 // Integration binding: we don't set integrationId on the tool config. For
 // chat-triggered runs the host resolves a memory tool's integration from the
 // connection owner's default memory connection (defaultIntegrationIdsByType) and
-// injects the chat thread id as the memory threadId, so save + search share the
-// same scope automatically. Requires the Telegram connection owner to also own a
-// memory connection (both are the admin in this deployment).
-const SAVE_TOOL = "memory/save-memory";
-const SEARCH_TOOL = "memory/search-memory";
+// injects the chat thread id as the memory threadId, so every memory call shares
+// the same scope automatically. Requires the Telegram connection owner to also
+// own a memory connection (both are the admin in this deployment).
+const MEMORY_TOOLS = [
+  "memory/save-memory",
+  "memory/search-memory",
+  "memory/list-memory",
+  "memory/update-memory",
+  "memory/delete-memory",
+] as const;
 const TELEGRAM_WF = /telegram/i;
 
 test.beforeEach(async ({ page }) => {
@@ -53,133 +57,219 @@ test.beforeEach(async ({ page }) => {
   await requireConnection(page, env.telegramConnection, { running: true });
 });
 
-test("memory (agent): saves a codeword, survives /clear, and is recalled via memory_search", async ({
+test("memory (agent): full lifecycle save → list → update → recall → delete via the memory tools", async ({
   page,
 }) => {
-  // Three human sends, each polled up to the human timeout.
-  test.setTimeout(env.humanTimeoutMs * 3 + 90_000);
+  // Six human sends + two /clear, each polled up to the human timeout.
+  test.setTimeout(env.humanTimeoutMs * 8 + 120_000);
   const t = await resolveTelegramTarget(page);
 
   const agent = await getAgent(page, "default");
   expect(agent, "default agent exists").toBeTruthy();
   const original: AgentToolConfig[] = agent?.tools ?? [];
 
-  // Attach the memory tools (preserving anything already there).
+  // Attach ALL memory tools (preserving anything already there). The agent needs
+  // every one available so it can choose update/delete itself; with only
+  // save+search attached it would hit "Tool memory_update not found".
   const withMemory: AgentToolConfig[] = [
     ...original.filter(
-      (x) => x.actionId !== SAVE_TOOL && x.actionId !== SEARCH_TOOL
+      (x) => !MEMORY_TOOLS.includes(x.actionId as (typeof MEMORY_TOOLS)[number])
     ),
-    { actionId: SAVE_TOOL, enabled: true },
-    { actionId: SEARCH_TOOL, enabled: true },
+    ...MEMORY_TOOLS.map((actionId) => ({ actionId, enabled: true })),
   ];
   await setAgentTools(page, "default", withMemory);
 
   // The agent only runs while the thread is under AI control.
   await release(page, t);
 
-  const token = `teal-${Date.now()}`;
+  const v1 = `teal-${Date.now()}`;
+  const v2 = `amber-${Date.now()}`;
 
   try {
-    // --- 1. SAVE: the agent should call memory_save and acknowledge. The
-    // durable proof comes later (recall after /clear); here we just wait for the
-    // run this send triggers to finish successfully so a save-time regression
-    // (e.g. a schema/binding break) fails fast with a clear message.
-    const saveFloor = await latestRunAt(page, TELEGRAM_WF);
-    await humanStep({
+    // --- 1. SAVE v1 -----------------------------------------------------------
+    const saveRun = await sendAwaitRun(page, t, {
       instruction:
         `Send this to your Telegram bot now:\n` +
-        `  Remember this: my secret codeword is ${token}. Save it to your memory.`,
-      until: async () => {
-        const run = (await getRuns(page)).find(
-          (r) =>
-            TELEGRAM_WF.test(r.workflow?.name ?? "") &&
-            (Date.parse(r.startedAt) || 0) > saveFloor
-        );
-        return run ? run.status !== "running" : false;
-      },
-      timeoutMs: env.humanTimeoutMs,
+        `  Remember this: my secret codeword is ${v1}. Save it to your memory.`,
     });
-    const saveRun = (await getRuns(page)).find(
-      (r) =>
-        TELEGRAM_WF.test(r.workflow?.name ?? "") &&
-        (Date.parse(r.startedAt) || 0) > saveFloor
-    );
-    expect(saveRun?.status, "save-message run succeeded").toBe("success");
-    // A green run is NOT enough: the model can mis-call memory_save (empty args,
-    // or {key,value} instead of {content}) so nothing gets stored. But a thinking
-    // model often makes a spurious empty call THEN retries correctly in the same
-    // run — so don't fail on the presence of an error, fail only if NO
-    // memory_save call succeeded. Fails fast here rather than letting the recall
-    // step time out 3 minutes later on a truly-empty memory.
-    const saves = (await runToolOutcomes(page, (saveRun as RunRow).id)).filter(
-      (o) => o.name === "memory_save"
-    );
-    expect(saves.length, "memory_save was called").toBeGreaterThan(0);
-    expect(
-      saves.some((o) => o.ok),
-      `at least one memory_save succeeded (errors: ${saves
-        .map((o) => o.error)
-        .filter(Boolean)
-        .join("; ")})`
-    ).toBe(true);
+    // A green run isn't proof a write landed: the model can mis-call memory_save
+    // (empty args, or {key,value} instead of {content}). A thinking model often
+    // makes a spurious bad call THEN retries correctly in the same run, so assert
+    // "at least one memory_save succeeded", not "none errored".
+    assertToolSucceeded(await runToolOutcomes(page, saveRun.id), "memory_save");
 
-    // --- 2. /clear: wipe the conversational history so the codeword is gone
-    // from context. Memory rows persist (separate table), so the only surviving
-    // copy is in memory — recall MUST go through memory_search.
-    await humanStep({
+    // --- 2. LIST (must surface v1) -------------------------------------------
+    const listRun = await sendAwaitRun(page, t, {
       instruction:
-        "Now send /clear to your Telegram bot (wipes chat history, keeps memory).",
-      until: async () => (await getMessages(page, t)).length === 0,
-      timeoutMs: env.humanTimeoutMs,
+        "Now send this to your Telegram bot:\n" +
+        "  List everything you have saved in memory.",
+      // The listed value should show up in the agent's reply.
+      until: replyContains(page, t, v1),
     });
+    assertToolSucceeded(await runToolOutcomes(page, listRun.id), "memory_list");
 
-    // --- 3. RECALL: with empty context, the agent must search memory to answer.
-    // Proof = the saved token reappears in a fresh AI assistant reply.
-    const recallFloor = await latestRunAt(page, TELEGRAM_WF);
-    await humanStep({
+    // --- 3. UPDATE v1 -> v2 ---------------------------------------------------
+    const updateRun = await sendAwaitRun(page, t, {
+      instruction:
+        `Now send this to your Telegram bot:\n` +
+        `  Actually, change my secret codeword to ${v2}. Update it in memory.`,
+    });
+    assertToolSucceeded(
+      await runToolOutcomes(page, updateRun.id),
+      "memory_update"
+    );
+
+    // --- 4. /clear then RECALL (must be v2, never v1) -------------------------
+    await clearHistory(page, t);
+    const recallRun = await sendAwaitRun(page, t, {
       instruction:
         "Now send this to your Telegram bot:\n" +
         "  What is my secret codeword? Search your memory before answering.",
-      until: async () => {
-        const msgs = await getMessages(page, t);
-        return msgs.some(
-          (m) =>
-            m.role === "assistant" &&
-            m.source !== "human" &&
-            contentText(m.content).includes(token)
-        );
-      },
-      timeoutMs: env.humanTimeoutMs,
+      until: replyContains(page, t, v2),
     });
+    assertToolSucceeded(
+      await runToolOutcomes(page, recallRun.id),
+      "memory_search"
+    );
+    // The superseded value must NOT come back — proves the update replaced it.
+    const recallReply = latestAssistantText(await getMessages(page, t));
+    expect(recallReply, "recall returns the updated value, not the old one").not.toContain(
+      v1
+    );
 
-    // Regression guard: the recall run itself must reach success (not error
-    // mid-tool-call). The assistant text can land a beat before the run row
-    // flips terminal, so poll to a terminal state rather than reading once.
-    await expect
-      .poll(
-        async () => {
-          const run = (await getRuns(page)).find(
-            (r) =>
-              TELEGRAM_WF.test(r.workflow?.name ?? "") &&
-              (Date.parse(r.startedAt) || 0) > recallFloor
-          );
-          return run && run.status !== "running" ? run.status : null;
-        },
-        {
-          message: "recall-message run did not reach a terminal state",
-          timeout: 30_000,
-        }
-      )
-      .toBe("success");
+    // --- 5. DELETE (also the cleanup) ----------------------------------------
+    const deleteRun = await sendAwaitRun(page, t, {
+      instruction:
+        "Now send this to your Telegram bot:\n" +
+        "  Delete my secret codeword from your memory.",
+    });
+    assertToolSucceeded(
+      await runToolOutcomes(page, deleteRun.id),
+      "memory_delete"
+    );
+
+    // --- 6. /clear then RECALL again (must be GONE) --------------------------
+    await clearHistory(page, t);
+    const goneRun = await sendAwaitRun(page, t, {
+      instruction:
+        "Finally, send this to your Telegram bot:\n" +
+        "  What is my secret codeword? Search your memory before answering.",
+    });
+    assertToolSucceeded(await runToolOutcomes(page, goneRun.id), "memory_search");
+    const goneReply = latestAssistantText(await getMessages(page, t));
+    expect(goneReply, "deleted codeword no longer recalled").not.toContain(v2);
   } finally {
-    // Cleanup: restore the default agent's original tool set.
+    // Restore the default agent's original tool set.
     await setAgentTools(page, "default", original);
     const restored = await getAgent(page, "default");
-    const stillThere = (restored?.tools ?? []).some(
+    const leftover = (restored?.tools ?? []).some(
       (x) =>
-        (x.actionId === SAVE_TOOL || x.actionId === SEARCH_TOOL) &&
+        MEMORY_TOOLS.includes(x.actionId as (typeof MEMORY_TOOLS)[number]) &&
         !original.some((o) => o.actionId === x.actionId)
     );
-    expect(stillThere, "memory tools removed on cleanup").toBe(false);
+    expect(leftover, "memory tools removed on cleanup").toBe(false);
   }
 });
+
+// --- helpers ---------------------------------------------------------------
+
+/** The matching telegram run started after `floor`, if any. */
+async function findRunAfter(
+  page: Page,
+  floor: number
+): Promise<RunRow | undefined> {
+  return (await getRuns(page)).find(
+    (r) =>
+      TELEGRAM_WF.test(r.workflow?.name ?? "") &&
+      (Date.parse(r.startedAt) || 0) > floor
+  );
+}
+
+/**
+ * Prompt the human, wait for the effect (a custom `until`, else the triggered
+ * run reaching a terminal state), then poll that run to success and return it.
+ * Splitting "the reply arrived" from "the run is terminal" matters: a content
+ * `until` can match while the run row is still flipping from running → success.
+ */
+async function sendAwaitRun(
+  page: Page,
+  t: TelegramTarget,
+  opts: { instruction: string; until?: () => Promise<boolean> }
+): Promise<RunRow> {
+  const floor = await latestRunAt(page, TELEGRAM_WF);
+  await humanStep({
+    instruction: opts.instruction,
+    until:
+      opts.until ??
+      (async () => {
+        const run = await findRunAfter(page, floor);
+        return run ? run.status !== "running" : false;
+      }),
+    timeoutMs: env.humanTimeoutMs,
+  });
+  let run: RunRow | undefined;
+  await expect
+    .poll(
+      async () => {
+        run = await findRunAfter(page, floor);
+        return run && run.status !== "running" ? run.status : null;
+      },
+      { message: "agent run did not reach a terminal state", timeout: 30_000 }
+    )
+    .toBe("success");
+  return run as RunRow;
+}
+
+/** Predicate: a fresh AI assistant reply contains `value`. */
+function replyContains(
+  page: Page,
+  t: TelegramTarget,
+  value: string
+): () => Promise<boolean> {
+  return async () => {
+    const msgs = await getMessages(page, t);
+    return msgs.some(
+      (m) =>
+        m.role === "assistant" &&
+        m.source !== "human" &&
+        contentText(m.content).includes(value)
+    );
+  };
+}
+
+/** /clear and wait for the thread history to empty. */
+async function clearHistory(page: Page, t: TelegramTarget): Promise<void> {
+  await humanStep({
+    instruction:
+      "Now send /clear to your Telegram bot (wipes chat history, keeps memory).",
+    until: async () => (await getMessages(page, t)).length === 0,
+    timeoutMs: env.humanTimeoutMs,
+  });
+}
+
+/** Text of the most recent AI assistant message (empty string if none). */
+function latestAssistantText(
+  msgs: Awaited<ReturnType<typeof getMessages>>
+): string {
+  const ai = msgs.filter((m) => m.role === "assistant" && m.source !== "human");
+  return ai.length ? contentText(ai[ai.length - 1].content) : "";
+}
+
+/**
+ * Assert a named tool ran AND at least one call succeeded (retries tolerated).
+ * Fails fast with the collected tool errors when every call failed.
+ */
+function assertToolSucceeded(
+  outcomes: Awaited<ReturnType<typeof runToolOutcomes>>,
+  toolName: string
+): void {
+  const calls = outcomes.filter((o) => o.name === toolName);
+  expect(calls.length, `${toolName} was called`).toBeGreaterThan(0);
+  expect(
+    calls.some((o) => o.ok),
+    `${toolName} succeeded (errors: ${calls
+      .map((o) => o.error)
+      .filter(Boolean)
+      .join("; ")})`
+  ).toBe(true);
+}

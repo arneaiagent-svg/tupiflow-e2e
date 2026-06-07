@@ -166,6 +166,32 @@ export async function setAgentTools(
   expect(res.ok(), `PUT agent tools: ${await safeBody(res)}`).toBeTruthy();
 }
 
+export interface RunRow {
+  id: string;
+  status: "running" | "success" | "error" | string;
+  startedAt: string;
+  error?: string | null;
+  workflow?: { id: string; name: string } | null;
+  workflowRunId?: string;
+}
+
+/** Recent workflow runs (newest first) from the dashboard runs API. */
+export async function getRuns(page: Page, pageSize = 20): Promise<RunRow[]> {
+  const res = await page.request.get(
+    `/api/dashboard/runs?page=1&pageSize=${pageSize}`
+  );
+  expect(res.ok(), "GET dashboard runs").toBeTruthy();
+  const body = await res.json();
+  return body.runs ?? [];
+}
+
+/** Newest run startedAt for a workflow whose name matches `nameRe` (ms, or 0). */
+export async function latestRunAt(page: Page, nameRe: RegExp): Promise<number> {
+  const runs = await getRuns(page);
+  const mine = runs.filter((r) => nameRe.test(r.workflow?.name ?? ""));
+  return mine.reduce((max, r) => Math.max(max, Date.parse(r.startedAt) || 0), 0);
+}
+
 /** Flatten a message's content to plain text (drops non-text parts). */
 export function contentText(content: ChatMessage["content"]): string {
   if (typeof content === "string") return content;

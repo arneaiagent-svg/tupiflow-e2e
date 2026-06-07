@@ -6,13 +6,19 @@ import {
   requirePluginInstalled,
 } from "./helpers/preflight.ts";
 import {
+  contentText,
   getMessages,
+  getRuns,
   getSettings,
   hasAttachmentPart,
+  latestRunAt,
+  release,
   resolveTelegramTarget,
   updateSettings,
   type ChatMessage,
 } from "./helpers/telegram-api.ts";
+
+const TELEGRAM_WF = /telegram/i;
 
 // Hybrid: only a human can send media FROM Telegram. For each media class we
 // snapshot the thread, ask you to send that type to the bot, then poll
@@ -52,10 +58,14 @@ test("telegram: inbound media (user → bot) of each type is stored", async ({
     });
   }
 
+  // The agent only runs while the thread is under AI control.
+  await release(page, t);
+
   try {
     for (const c of CASES) {
-      // Only count messages newer than the marker we capture right before asking.
+      // Snapshot messages + the newest run, both captured right before asking.
       const seen = new Set((await getMessages(page, t)).map(msgKey));
+      const runFloor = await latestRunAt(page, TELEGRAM_WF);
       await humanStep({
         instruction: `Send ${c.hint} to your Telegram bot now (testing inbound ${c.label}).`,
         until: async () => {
@@ -69,6 +79,27 @@ test("telegram: inbound media (user → bot) of each type is stored", async ({
         },
         timeoutMs: env.humanTimeoutMs,
       });
+
+      // Regression guard: storage alone isn't enough — the agent must actually
+      // process the attachment. Wait for the run this send triggered to reach a
+      // terminal state and assert it did NOT error (a malformed file/video part
+      // used to throw "messages do not match the ModelMessage[] schema").
+      await expect
+        .poll(
+          async () => {
+            const run = (await getRuns(page)).find(
+              (r) =>
+                TELEGRAM_WF.test(r.workflow?.name ?? "") &&
+                (Date.parse(r.startedAt) || 0) > runFloor
+            );
+            return run && run.status !== "running" ? run.status : null;
+          },
+          {
+            message: `${c.label}: agent run did not reach a terminal state`,
+            timeout: 30_000,
+          }
+        )
+        .toBe("success");
     }
   } finally {
     await updateSettings(page, t.integrationId, {
@@ -77,8 +108,9 @@ test("telegram: inbound media (user → bot) of each type is stored", async ({
   }
 });
 
+// Key on createdAt + role + TEXT only. Attachment parts carry presigned S3 URLs
+// that are regenerated on every GET, so serializing full content would make an
+// unchanged message look new on each poll (false positive).
 function msgKey(m: ChatMessage): string {
-  return `${m.createdAt ?? ""}|${m.role}|${
-    typeof m.content === "string" ? m.content : JSON.stringify(m.content)
-  }`;
+  return `${m.createdAt ?? ""}|${m.role}|${m.source ?? ""}|${contentText(m.content)}`;
 }

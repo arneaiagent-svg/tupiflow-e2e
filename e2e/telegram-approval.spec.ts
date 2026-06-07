@@ -6,6 +6,7 @@ import {
   requirePluginInstalled,
 } from "./helpers/preflight.ts";
 import {
+  contentText,
   getAgent,
   getMessages,
   resolveTelegramTarget,
@@ -81,8 +82,7 @@ test("telegram: agent tool gated by requireApproval pauses then runs after appro
   }
 });
 
+// Text-only key: attachment parts carry presigned URLs that change per GET.
 function msgKey(m: ChatMessage): string {
-  return `${m.createdAt ?? ""}|${m.role}|${
-    typeof m.content === "string" ? m.content : JSON.stringify(m.content)
-  }`;
+  return `${m.createdAt ?? ""}|${m.role}|${m.source ?? ""}|${contentText(m.content)}`;
 }

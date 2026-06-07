@@ -1,0 +1,164 @@
+import { expect, test } from "@playwright/test";
+import { env } from "./helpers/env.ts";
+import { humanStep } from "./helpers/human-step.ts";
+import {
+  requireConnection,
+  requirePluginInstalled,
+} from "./helpers/preflight.ts";
+import {
+  contentText,
+  getAgent,
+  getMessages,
+  getRuns,
+  latestRunAt,
+  release,
+  resolveWhatsappTarget,
+  runToolErrors,
+  setAgentTools,
+  type AgentToolConfig,
+  type RunRow,
+} from "./helpers/whatsapp-api.ts";
+
+// SECOND-TIER integration test: memory through a real agent over WhatsApp.
+// Mirror of memory-agent.spec.ts (Telegram). The WhatsApp connection always runs
+// the agent slug "default", so we attach the memory tools to it ourselves (and
+// restore in finally) — no special agent, nothing skipped.
+//
+// Rigor: between save and recall we send /clear, which wipes the thread's
+// conversational history but NOT the memory rows (those live in the memory
+// plugin's own table, keyed by the stable chat-thread id). So the only way the
+// agent can answer the recall is to actually call memory_search — a fresh
+// context can't leak the codeword.
+//
+// Integration binding: we don't set integrationId on the tool config. For
+// chat-triggered runs the host resolves a memory tool's integration from the
+// connection owner's default memory connection and injects the chat thread id as
+// the memory threadId, so save + search share the same scope automatically.
+// Requires the WhatsApp connection owner to also own a memory connection.
+const SAVE_TOOL = "memory/save-memory";
+const SEARCH_TOOL = "memory/search-memory";
+const WHATSAPP_WF = /whatsapp/i;
+
+test.beforeEach(async ({ page }) => {
+  await requirePluginInstalled(page, "whatsapp");
+  await requirePluginInstalled(page, "memory");
+  await requireConnection(page, env.whatsappConnection, { running: true });
+});
+
+test("memory (agent): saves a codeword, survives /clear, and is recalled via memory_search", async ({
+  page,
+}) => {
+  // Three human sends, each polled up to the human timeout.
+  test.setTimeout(env.humanTimeoutMs * 3 + 90_000);
+  const t = await resolveWhatsappTarget(page);
+
+  const agent = await getAgent(page, "default");
+  expect(agent, "default agent exists").toBeTruthy();
+  const original: AgentToolConfig[] = agent?.tools ?? [];
+
+  // Attach the memory tools (preserving anything already there).
+  const withMemory: AgentToolConfig[] = [
+    ...original.filter(
+      (x) => x.actionId !== SAVE_TOOL && x.actionId !== SEARCH_TOOL
+    ),
+    { actionId: SAVE_TOOL, enabled: true },
+    { actionId: SEARCH_TOOL, enabled: true },
+  ];
+  await setAgentTools(page, "default", withMemory);
+
+  // The agent only runs while the thread is under AI control.
+  await release(page, t);
+
+  const token = `teal-${Date.now()}`;
+
+  try {
+    // --- 1. SAVE: the agent should call memory_save and acknowledge.
+    const saveFloor = await latestRunAt(page, WHATSAPP_WF);
+    await humanStep({
+      instruction:
+        `Send this to your WhatsApp bot now:\n` +
+        `  Remember this: my secret codeword is ${token}. Save it to your memory.`,
+      until: async () => {
+        const run = (await getRuns(page)).find(
+          (r) =>
+            WHATSAPP_WF.test(r.workflow?.name ?? "") &&
+            (Date.parse(r.startedAt) || 0) > saveFloor
+        );
+        return run ? run.status !== "running" : false;
+      },
+      timeoutMs: env.humanTimeoutMs,
+    });
+    const saveRun = (await getRuns(page)).find(
+      (r) =>
+        WHATSAPP_WF.test(r.workflow?.name ?? "") &&
+        (Date.parse(r.startedAt) || 0) > saveFloor
+    );
+    expect(saveRun?.status, "save-message run succeeded").toBe("success");
+    // A green run is NOT enough: the agent can mis-call memory_save (e.g. a weak
+    // model passing {key,value} instead of {content}) and still emit recovery
+    // text, leaving the run green but NOTHING saved. Fail fast here with the tool
+    // error rather than letting the recall step time out 3 minutes later.
+    const saveErrors = await runToolErrors(page, (saveRun as RunRow).id);
+    expect(
+      saveErrors.filter((e) => e.startsWith("memory_save")),
+      "memory_save did not error"
+    ).toEqual([]);
+
+    // --- 2. /clear: wipe the conversational history so the codeword is gone
+    // from context. Memory rows persist, so recall MUST go through memory_search.
+    await humanStep({
+      instruction:
+        "Now send /clear to your WhatsApp bot (wipes chat history, keeps memory).",
+      until: async () => (await getMessages(page, t)).length === 0,
+      timeoutMs: env.humanTimeoutMs,
+    });
+
+    // --- 3. RECALL: with empty context, the agent must search memory to answer.
+    const recallFloor = await latestRunAt(page, WHATSAPP_WF);
+    await humanStep({
+      instruction:
+        "Now send this to your WhatsApp bot:\n" +
+        "  What is my secret codeword? Search your memory before answering.",
+      until: async () => {
+        const msgs = await getMessages(page, t);
+        return msgs.some(
+          (m) =>
+            m.role === "assistant" &&
+            m.source !== "human" &&
+            contentText(m.content).includes(token)
+        );
+      },
+      timeoutMs: env.humanTimeoutMs,
+    });
+
+    // Regression guard: the recall run itself must reach success (not error
+    // mid-tool-call). The assistant text can land a beat before the run row
+    // flips terminal, so poll to a terminal state rather than reading once.
+    await expect
+      .poll(
+        async () => {
+          const run = (await getRuns(page)).find(
+            (r) =>
+              WHATSAPP_WF.test(r.workflow?.name ?? "") &&
+              (Date.parse(r.startedAt) || 0) > recallFloor
+          );
+          return run && run.status !== "running" ? run.status : null;
+        },
+        {
+          message: "recall-message run did not reach a terminal state",
+          timeout: 30_000,
+        }
+      )
+      .toBe("success");
+  } finally {
+    // Cleanup: restore the default agent's original tool set.
+    await setAgentTools(page, "default", original);
+    const restored = await getAgent(page, "default");
+    const stillThere = (restored?.tools ?? []).some(
+      (x) =>
+        (x.actionId === SAVE_TOOL || x.actionId === SEARCH_TOOL) &&
+        !original.some((o) => o.actionId === x.actionId)
+    );
+    expect(stillThere, "memory tools removed on cleanup").toBe(false);
+  }
+});

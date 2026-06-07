@@ -18,19 +18,27 @@ export interface ChatMessage {
   createdAt?: string;
 }
 
-/** Locate the Telegram connection + its first thread from GET /api/chat-connections. */
-export async function resolveTelegramTarget(page: Page): Promise<TelegramTarget> {
+/**
+ * Locate a chat connection of `type` + its first thread from
+ * GET /api/chat-connections. The chat-connections API is connection-type
+ * agnostic (telegram, whatsapp, …), so every helper below works against any
+ * resolved target — only this lookup is type-specific.
+ */
+export async function resolveChatTarget(
+  page: Page,
+  type: string
+): Promise<TelegramTarget> {
   const res = await page.request.get("/api/chat-connections");
   expect(res.ok(), "GET /api/chat-connections").toBeTruthy();
   const body = await res.json();
   const conn = (body.connections ?? []).find(
-    (c: { type?: string }) => c.type === "telegram"
+    (c: { type?: string }) => c.type === type
   );
-  if (!conn) throw new Error("No telegram connection on /api/chat-connections.");
+  if (!conn) throw new Error(`No ${type} connection on /api/chat-connections.`);
   const thread = (conn.threads ?? [])[0];
   if (!thread) {
     throw new Error(
-      "Telegram connection has no thread yet. DM the bot once so a thread exists."
+      `${type} connection has no thread yet. DM the bot once so a thread exists.`
     );
   }
   return {
@@ -38,6 +46,11 @@ export async function resolveTelegramTarget(page: Page): Promise<TelegramTarget>
     threadId: thread.threadId,
     chatId: thread.chatId ?? null,
   };
+}
+
+/** Locate the Telegram connection + its first thread. */
+export function resolveTelegramTarget(page: Page): Promise<TelegramTarget> {
+  return resolveChatTarget(page, "telegram");
 }
 
 export async function getThreadMeta(

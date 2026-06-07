@@ -144,14 +144,25 @@ test("memory (agent): saves a codeword, survives /clear, and is recalled via mem
       timeoutMs: env.humanTimeoutMs,
     });
 
-    // Regression guard: the recall run itself must have reached success (not
-    // errored mid-tool-call).
-    const recallRun = (await getRuns(page)).find(
-      (r) =>
-        TELEGRAM_WF.test(r.workflow?.name ?? "") &&
-        (Date.parse(r.startedAt) || 0) > recallFloor
-    );
-    expect(recallRun?.status, "recall-message run succeeded").toBe("success");
+    // Regression guard: the recall run itself must reach success (not error
+    // mid-tool-call). The assistant text can land a beat before the run row
+    // flips terminal, so poll to a terminal state rather than reading once.
+    await expect
+      .poll(
+        async () => {
+          const run = (await getRuns(page)).find(
+            (r) =>
+              TELEGRAM_WF.test(r.workflow?.name ?? "") &&
+              (Date.parse(r.startedAt) || 0) > recallFloor
+          );
+          return run && run.status !== "running" ? run.status : null;
+        },
+        {
+          message: "recall-message run did not reach a terminal state",
+          timeout: 30_000,
+        }
+      )
+      .toBe("success");
   } finally {
     // Cleanup: restore the default agent's original tool set.
     await setAgentTools(page, "default", original);

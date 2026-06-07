@@ -242,6 +242,52 @@ export async function runToolErrors(
   return errors;
 }
 
+export interface ToolOutcome {
+  name: string;
+  ok: boolean;
+  error: string | null;
+}
+
+/**
+ * Every tool-result in a run as `{name, ok, error}`. Unlike runToolErrors this
+ * keeps successes too, so a caller can tell "the tool errored once then a retry
+ * succeeded" (model self-correction) from "every call failed". A green run can
+ * contain both an errored and a successful call to the same tool.
+ */
+export async function runToolOutcomes(
+  page: Page,
+  execId: string
+): Promise<ToolOutcome[]> {
+  const res = await page.request.get(`/api/dashboard/runs/${enc(execId)}`);
+  if (!res.ok()) return [];
+  const detail = await res.json();
+  const outcomes: ToolOutcome[] = [];
+  const seen = new WeakSet<object>();
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (seen.has(node as object)) return;
+    seen.add(node as object);
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (obj.type === "tool-result") {
+      const out = obj.output as { error?: unknown } | undefined;
+      const error =
+        out && typeof out.error === "string" && out.error ? out.error : null;
+      outcomes.push({
+        name: String(obj.toolName ?? "tool"),
+        ok: error === null,
+        error,
+      });
+    }
+    for (const v of Object.values(obj)) walk(v);
+  };
+  walk(detail);
+  return outcomes;
+}
+
 /** Flatten a message's content to plain text (drops non-text parts). */
 export function contentText(content: ChatMessage["content"]): string {
   if (typeof content === "string") return content;

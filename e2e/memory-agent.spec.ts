@@ -13,7 +13,7 @@ import {
   latestRunAt,
   release,
   resolveTelegramTarget,
-  runToolErrors,
+  runToolOutcomes,
   setAgentTools,
   type AgentToolConfig,
   type RunRow,
@@ -105,15 +105,23 @@ test("memory (agent): saves a codeword, survives /clear, and is recalled via mem
         (Date.parse(r.startedAt) || 0) > saveFloor
     );
     expect(saveRun?.status, "save-message run succeeded").toBe("success");
-    // A green run is NOT enough: the agent can mis-call memory_save (e.g. a weak
-    // model passing {key,value} instead of {content}) and still emit recovery
-    // text, leaving the run green but NOTHING saved. Fail fast here with the tool
-    // error rather than letting the recall step time out 3 minutes later.
-    const saveErrors = await runToolErrors(page, (saveRun as RunRow).id);
+    // A green run is NOT enough: the model can mis-call memory_save (empty args,
+    // or {key,value} instead of {content}) so nothing gets stored. But a thinking
+    // model often makes a spurious empty call THEN retries correctly in the same
+    // run — so don't fail on the presence of an error, fail only if NO
+    // memory_save call succeeded. Fails fast here rather than letting the recall
+    // step time out 3 minutes later on a truly-empty memory.
+    const saves = (await runToolOutcomes(page, (saveRun as RunRow).id)).filter(
+      (o) => o.name === "memory_save"
+    );
+    expect(saves.length, "memory_save was called").toBeGreaterThan(0);
     expect(
-      saveErrors.filter((e) => e.startsWith("memory_save")),
-      "memory_save did not error"
-    ).toEqual([]);
+      saves.some((o) => o.ok),
+      `at least one memory_save succeeded (errors: ${saves
+        .map((o) => o.error)
+        .filter(Boolean)
+        .join("; ")})`
+    ).toBe(true);
 
     // --- 2. /clear: wipe the conversational history so the codeword is gone
     // from context. Memory rows persist (separate table), so the only surviving

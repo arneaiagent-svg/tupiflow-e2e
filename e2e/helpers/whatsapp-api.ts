@@ -20,6 +20,7 @@ export {
   getRuns,
   latestRunAt,
   runToolErrors,
+  runToolOutcomes,
   contentText,
   hasAttachmentPart,
   type ChatMessage,

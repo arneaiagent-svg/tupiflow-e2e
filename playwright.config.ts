@@ -59,7 +59,7 @@ export default defineConfig({
       // Headed so you can watch, and so the console prompts are obvious.
       name: "hybrid",
       testMatch:
-        /(whatsapp|telegram)\.spec\.ts|telegram-(inbound-media|keywords|approval)\.spec\.ts/,
+        /(whatsapp|telegram)\.spec\.ts|telegram-(inbound-media|keywords|takeover-notify|approval)\.spec\.ts/,
       dependencies: ["setup"],
       use: {
         ...devices["Desktop Chrome"],

@@ -6,7 +6,6 @@ import {
   requirePluginInstalled,
 } from "./helpers/preflight.ts";
 import {
-  contentText,
   getMessages,
   getSettings,
   getThreadMeta,
@@ -52,24 +51,25 @@ test("telegram: a trigger keyword auto-flips the thread into human takeover", as
 });
 
 test("telegram: the /clear command wipes thread history", async ({ page }) => {
-  test.setTimeout(env.humanTimeoutMs + 60_000);
+  test.setTimeout(env.humanTimeoutMs * 2 + 60_000);
   const t = await resolveTelegramTarget(page);
 
-  // Make sure there is at least one prior message to clear, then have the human
-  // issue /clear. The command deletes connection_thread_messages and replies
-  // with a confirmation; we assert that confirmation appears (and history is
-  // small afterwards).
+  // /clear deletes connection_thread_messages and replies with a confirmation,
+  // but that confirmation is a fire-and-forget adapter push (not persisted), so
+  // we can't assert on its text. The durable, observable effect is that thread
+  // history becomes EMPTY. Self-contained: first populate (so the thread isn't
+  // already empty), then clear.
   await humanStep({
     instruction:
-      "Send /clear to your Telegram bot now (clears this thread's history).",
-    until: async () => {
-      const msgs = await getMessages(page, t);
-      return msgs.some((m) =>
-        /cleared conversation history|no conversation history/i.test(
-          contentText(m.content)
-        )
-      );
-    },
+      "Send any message (e.g. 'hi') to your Telegram bot now to seed history.",
+    until: async () => (await getMessages(page, t)).length > 0,
+    timeoutMs: env.humanTimeoutMs,
+  });
+
+  await humanStep({
+    instruction:
+      "Now send /clear to your Telegram bot (clears this thread's history).",
+    until: async () => (await getMessages(page, t)).length === 0,
     timeoutMs: env.humanTimeoutMs,
   });
 });

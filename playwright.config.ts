@@ -50,7 +50,7 @@ export default defineConfig({
       // Fully automated UI/tool tests.
       name: "automated",
       testMatch:
-        /(kanban|telemetry|memory|workflow-builder)(-agent)?\.spec\.ts|telegram-(takeover|outbound-media)\.spec\.ts/,
+        /(kanban|telemetry|memory|workflow-builder)\.spec\.ts|telegram-(takeover|outbound-media)\.spec\.ts/,
       dependencies: ["setup"],
       use: { ...devices["Desktop Chrome"], storageState: adminState },
     },
@@ -59,7 +59,7 @@ export default defineConfig({
       // Headed so you can watch, and so the console prompts are obvious.
       name: "hybrid",
       testMatch:
-        /(whatsapp|telegram)\.spec\.ts|telegram-(inbound-media|keywords|takeover-notify|approval)\.spec\.ts/,
+        /(whatsapp|telegram)\.spec\.ts|telegram-(inbound-media|keywords|takeover-notify|approval)\.spec\.ts|memory-agent\.spec\.ts/,
       dependencies: ["setup"],
       use: {
         ...devices["Desktop Chrome"],

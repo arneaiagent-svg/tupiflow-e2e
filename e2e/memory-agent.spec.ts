@@ -1,60 +1,155 @@
 import { expect, test } from "@playwright/test";
+import { env } from "./helpers/env.ts";
+import { humanStep } from "./helpers/human-step.ts";
+import {
+  requireConnection,
+  requirePluginInstalled,
+} from "./helpers/preflight.ts";
+import {
+  contentText,
+  getAgent,
+  getMessages,
+  getRuns,
+  latestRunAt,
+  release,
+  resolveTelegramTarget,
+  setAgentTools,
+  type AgentToolConfig,
+} from "./helpers/telegram-api.ts";
 
-// SECOND-TIER integration test: memory through a real agent in /chat. Slower and
-// nondeterministic (the LLM decides whether to call the tools), so it is a
-// complement to the deterministic memory.spec.ts (/tools), not a replacement.
+// SECOND-TIER integration test: memory through a real agent over a real chat
+// connection (Telegram). Slower and nondeterministic (the LLM decides whether to
+// call the tools), so it complements the deterministic memory.spec.ts (/tools) —
+// it does not replace it.
 //
-// PREREQUISITE (your point): the agent must already exist and have the memory
-// tools attached + a provider selected — create it on /agents first. Set its
-// display name in E2E_MEMORY_AGENT to enable this test; without it the test is
-// skipped (we won't pretend to test memory against an agent that has no memory).
-const MEMORY_AGENT = process.env.E2E_MEMORY_AGENT;
+// Why Telegram (not /chat): the prior /chat version needed a pre-built
+// memory-enabled agent named via E2E_MEMORY_AGENT and was skipped otherwise.
+// The Telegram connection always runs the agent slug "default", so we attach the
+// memory tools to it ourselves (and restore in finally), exactly like the
+// required-tool-approval spec does — no special agent, nothing skipped.
+//
+// The rigorous part: between save and recall we send /clear, which wipes the
+// thread's conversational history but NOT the memory rows (those live in the
+// memory plugin's own table, keyed by the stable chat-thread id). So the only
+// way the agent can answer the recall is to actually call memory_search — a
+// fresh context can't leak the codeword. This is the property the /chat version
+// couldn't guarantee.
+//
+// Integration binding: we don't set integrationId on the tool config. For
+// chat-triggered runs the host resolves a memory tool's integration from the
+// connection owner's default memory connection (defaultIntegrationIdsByType) and
+// injects the chat thread id as the memory threadId, so save + search share the
+// same scope automatically. Requires the Telegram connection owner to also own a
+// memory connection (both are the admin in this deployment).
+const SAVE_TOOL = "memory/save-memory";
+const SEARCH_TOOL = "memory/search-memory";
+const TELEGRAM_WF = /telegram/i;
 
-test.skip(
-  !MEMORY_AGENT,
-  "Set E2E_MEMORY_AGENT to a /chat agent that has the memory tools attached."
-);
+test.beforeEach(async ({ page }) => {
+  await requirePluginInstalled(page, "telegram");
+  await requirePluginInstalled(page, "memory");
+  await requireConnection(page, env.telegramConnection, { running: true });
+});
 
-test("memory (agent): stores a fact and recalls it via the memory tools", async ({
+test("memory (agent): saves a codeword, survives /clear, and is recalled via memory_search", async ({
   page,
 }) => {
-  test.setTimeout(180_000);
-  await page.goto("/chat");
+  // Three human sends, each polled up to the human timeout.
+  test.setTimeout(env.humanTimeoutMs * 3 + 90_000);
+  const t = await resolveTelegramTarget(page);
 
-  const input = page.getByPlaceholder(/Ask anything/i);
-  await expect(input).toBeVisible({ timeout: 30_000 });
+  const agent = await getAgent(page, "default");
+  expect(agent, "default agent exists").toBeTruthy();
+  const original: AgentToolConfig[] = agent?.tools ?? [];
 
-  // Switch to the memory-enabled agent.
-  await page.getByRole("combobox").first().click();
-  await page.getByRole("option", { name: MEMORY_AGENT as string }).click();
+  // Attach the memory tools (preserving anything already there).
+  const withMemory: AgentToolConfig[] = [
+    ...original.filter(
+      (x) => x.actionId !== SAVE_TOOL && x.actionId !== SEARCH_TOOL
+    ),
+    { actionId: SAVE_TOOL, enabled: true },
+    { actionId: SEARCH_TOOL, enabled: true },
+  ];
+  await setAgentTools(page, "default", withMemory);
+
+  // The agent only runs while the thread is under AI control.
+  await release(page, t);
 
   const token = `teal-${Date.now()}`;
-  const submit = page.getByRole("button", { name: /submit/i });
 
-  // Store — the agent should call memory_save (tool card renders its name).
-  await input.fill(
-    `Please remember this fact and save it to memory: my secret codeword is ${token}.`
-  );
-  await submit.click();
-  await expect(
-    page.getByText("memory_save", { exact: false }).last()
-  ).toBeVisible({ timeout: 90_000 });
-  await expect(page.locator(".is-assistant").last()).toBeVisible({
-    timeout: 90_000,
-  });
+  try {
+    // --- 1. SAVE: the agent should call memory_save and acknowledge. The
+    // durable proof comes later (recall after /clear); here we just wait for the
+    // run this send triggers to finish successfully so a save-time regression
+    // (e.g. a schema/binding break) fails fast with a clear message.
+    const saveFloor = await latestRunAt(page, TELEGRAM_WF);
+    await humanStep({
+      instruction:
+        `Send this to your Telegram bot now:\n` +
+        `  Remember this: my secret codeword is ${token}. Save it to your memory.`,
+      until: async () => {
+        const run = (await getRuns(page)).find(
+          (r) =>
+            TELEGRAM_WF.test(r.workflow?.name ?? "") &&
+            (Date.parse(r.startedAt) || 0) > saveFloor
+        );
+        return run ? run.status !== "running" : false;
+      },
+      timeoutMs: env.humanTimeoutMs,
+    });
+    const saveRun = (await getRuns(page)).find(
+      (r) =>
+        TELEGRAM_WF.test(r.workflow?.name ?? "") &&
+        (Date.parse(r.startedAt) || 0) > saveFloor
+    );
+    expect(saveRun?.status, "save-message run succeeded").toBe("success");
 
-  // Recall — the agent should call memory_search (proves retrieval, not just
-  // context-window leakage)...
-  await input.fill(
-    "What is my secret codeword? Search your memory before answering."
-  );
-  await submit.click();
-  await expect(
-    page.getByText("memory_search", { exact: false }).last()
-  ).toBeVisible({ timeout: 90_000 });
+    // --- 2. /clear: wipe the conversational history so the codeword is gone
+    // from context. Memory rows persist (separate table), so the only surviving
+    // copy is in memory — recall MUST go through memory_search.
+    await humanStep({
+      instruction:
+        "Now send /clear to your Telegram bot (wipes chat history, keeps memory).",
+      until: async () => (await getMessages(page, t)).length === 0,
+      timeoutMs: env.humanTimeoutMs,
+    });
 
-  // ...and the recalled value lands in the final assistant message.
-  await expect(page.locator(".is-assistant").last()).toContainText(token, {
-    timeout: 90_000,
-  });
+    // --- 3. RECALL: with empty context, the agent must search memory to answer.
+    // Proof = the saved token reappears in a fresh AI assistant reply.
+    const recallFloor = await latestRunAt(page, TELEGRAM_WF);
+    await humanStep({
+      instruction:
+        "Now send this to your Telegram bot:\n" +
+        "  What is my secret codeword? Search your memory before answering.",
+      until: async () => {
+        const msgs = await getMessages(page, t);
+        return msgs.some(
+          (m) =>
+            m.role === "assistant" &&
+            m.source !== "human" &&
+            contentText(m.content).includes(token)
+        );
+      },
+      timeoutMs: env.humanTimeoutMs,
+    });
+
+    // Regression guard: the recall run itself must have reached success (not
+    // errored mid-tool-call).
+    const recallRun = (await getRuns(page)).find(
+      (r) =>
+        TELEGRAM_WF.test(r.workflow?.name ?? "") &&
+        (Date.parse(r.startedAt) || 0) > recallFloor
+    );
+    expect(recallRun?.status, "recall-message run succeeded").toBe("success");
+  } finally {
+    // Cleanup: restore the default agent's original tool set.
+    await setAgentTools(page, "default", original);
+    const restored = await getAgent(page, "default");
+    const stillThere = (restored?.tools ?? []).some(
+      (x) =>
+        (x.actionId === SAVE_TOOL || x.actionId === SEARCH_TOOL) &&
+        !original.some((o) => o.actionId === x.actionId)
+    );
+    expect(stillThere, "memory tools removed on cleanup").toBe(false);
+  }
 });

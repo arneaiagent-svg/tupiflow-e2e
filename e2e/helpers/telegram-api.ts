@@ -179,6 +179,72 @@ export async function setAgentTools(
   expect(res.ok(), `PUT agent tools: ${await safeBody(res)}`).toBeTruthy();
 }
 
+export interface StepResult {
+  success: boolean;
+  data?: { id?: string; results?: Array<{ id: string; content?: string }> } & Record<
+    string,
+    unknown
+  >;
+  error?: { message: string };
+}
+
+/** First integration of `type` (default "memory") from GET /api/integrations. */
+export async function resolveIntegrationId(
+  page: Page,
+  type = "memory"
+): Promise<string> {
+  const res = await page.request.get("/api/integrations");
+  expect(res.ok(), "GET /api/integrations").toBeTruthy();
+  const body = await res.json();
+  const list: Array<{ id: string; type: string }> = Array.isArray(body)
+    ? body
+    : (body.integrations ?? []);
+  const found = list.find((i) => i.type === type);
+  if (!found) throw new Error(`No ${type} integration on /api/integrations.`);
+  return found.id;
+}
+
+/**
+ * Invoke a plugin action directly through POST /api/tools/test (no agent, no
+ * LLM) — the deterministic path used to set up/tear down state a spec depends on.
+ */
+export async function invokeTool(
+  page: Page,
+  actionId: string,
+  integrationId: string,
+  input: Record<string, unknown>
+): Promise<StepResult> {
+  const res = await page.request.post("/api/tools/test", {
+    data: { actionId, integrationId, input },
+  });
+  expect(res.ok(), `POST tools/test ${actionId}: ${await safeBody(res)}`).toBeTruthy();
+  const body = (await res.json()) as { result?: StepResult };
+  if (!body.result) throw new Error(`tools/test ${actionId} returned no result.`);
+  return body.result;
+}
+
+/**
+ * Delete every memory row for `threadId` via the deterministic /tools path, so a
+ * spec starts from an empty memory (e.g. so the agent genuinely INSERTS rather
+ * than UPDATEs a leftover). Returns the number of rows deleted.
+ */
+export async function purgeThreadMemory(
+  page: Page,
+  integrationId: string,
+  threadId: string
+): Promise<number> {
+  const listed = await invokeTool(page, "memory/list-memory", integrationId, {
+    threadId,
+  });
+  const rows = listed.data?.results ?? [];
+  for (const row of rows) {
+    await invokeTool(page, "memory/delete-memory", integrationId, {
+      memoryId: row.id,
+    });
+  }
+  return rows.length;
+}
+
 export interface RunRow {
   id: string;
   status: "running" | "success" | "error" | string;

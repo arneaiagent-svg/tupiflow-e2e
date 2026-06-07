@@ -11,7 +11,9 @@ import {
   getMessages,
   getRuns,
   latestRunAt,
+  purgeThreadMemory,
   release,
+  resolveIntegrationId,
   resolveTelegramTarget,
   runToolOutcomes,
   setAgentTools,
@@ -81,6 +83,13 @@ test("memory (agent): full lifecycle save → list → update → recall → del
 
   // The agent only runs while the thread is under AI control.
   await release(page, t);
+
+  // Clean slate: delete any memory rows left by a prior run on this thread.
+  // Without this the agent finds an existing codeword on the SAVE step and
+  // reaches for memory_update (or a not-yet-attached tool) instead of
+  // memory_save, and the lifecycle no longer exercises a genuine insert.
+  const memoryIntegrationId = await resolveIntegrationId(page, "memory");
+  await purgeThreadMemory(page, memoryIntegrationId, t.threadId);
 
   const v1 = `teal-${Date.now()}`;
   const v2 = `amber-${Date.now()}`;

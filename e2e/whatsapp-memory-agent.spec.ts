@@ -37,7 +37,9 @@ import {
 // Requires the WhatsApp connection owner to also own a memory connection.
 const SAVE_TOOL = "memory/save-memory";
 const SEARCH_TOOL = "memory/search-memory";
-const WHATSAPP_WF = /whatsapp/i;
+// The WhatsApp connection's workflow is named exactly "bot" (Telegram's is
+// "telegram bot"); match it exactly so we don't also pick up telegram runs.
+const WHATSAPP_WF = /^bot$/i;
 
 test.beforeEach(async ({ page }) => {
   await requirePluginInstalled(page, "whatsapp");

@@ -18,7 +18,9 @@ import {
   type ChatMessage,
 } from "./helpers/whatsapp-api.ts";
 
-const WHATSAPP_WF = /whatsapp/i;
+// The WhatsApp connection's workflow is named exactly "bot" (Telegram's is
+// "telegram bot"); match it exactly so we don't also pick up telegram runs.
+const WHATSAPP_WF = /^bot$/i;
 
 // Hybrid: only a human can send media FROM WhatsApp. For each media class we
 // snapshot the thread, ask you to send that type to the bot, then poll

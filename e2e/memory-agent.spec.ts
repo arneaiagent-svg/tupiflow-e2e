@@ -13,8 +13,10 @@ import {
   latestRunAt,
   release,
   resolveTelegramTarget,
+  runToolErrors,
   setAgentTools,
   type AgentToolConfig,
+  type RunRow,
 } from "./helpers/telegram-api.ts";
 
 // SECOND-TIER integration test: memory through a real agent over a real chat
@@ -103,6 +105,15 @@ test("memory (agent): saves a codeword, survives /clear, and is recalled via mem
         (Date.parse(r.startedAt) || 0) > saveFloor
     );
     expect(saveRun?.status, "save-message run succeeded").toBe("success");
+    // A green run is NOT enough: the agent can mis-call memory_save (e.g. a weak
+    // model passing {key,value} instead of {content}) and still emit recovery
+    // text, leaving the run green but NOTHING saved. Fail fast here with the tool
+    // error rather than letting the recall step time out 3 minutes later.
+    const saveErrors = await runToolErrors(page, (saveRun as RunRow).id);
+    expect(
+      saveErrors.filter((e) => e.startsWith("memory_save")),
+      "memory_save did not error"
+    ).toEqual([]);
 
     // --- 2. /clear: wipe the conversational history so the codeword is gone
     // from context. Memory rows persist (separate table), so the only surviving

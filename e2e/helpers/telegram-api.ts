@@ -192,6 +192,43 @@ export async function latestRunAt(page: Page, nameRe: RegExp): Promise<number> {
   return mine.reduce((max, r) => Math.max(max, Date.parse(r.startedAt) || 0), 0);
 }
 
+/**
+ * Tool-call errors inside a run, as `"toolName: message"` strings. The workflow
+ * can report status:"success" even when a tool threw (the agent recovers and
+ * still emits text), so a green run is NOT proof the tools worked — scan the
+ * tool-result parts in the run detail for `error`. Returns [] if the run is
+ * clean or the detail can't be read.
+ */
+export async function runToolErrors(
+  page: Page,
+  execId: string
+): Promise<string[]> {
+  const res = await page.request.get(`/api/dashboard/runs/${enc(execId)}`);
+  if (!res.ok()) return [];
+  const detail = await res.json();
+  const errors: string[] = [];
+  const seen = new WeakSet<object>();
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (seen.has(node as object)) return;
+    seen.add(node as object);
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (obj.type === "tool-result") {
+      const out = obj.output as { error?: unknown } | undefined;
+      if (out && typeof out.error === "string" && out.error) {
+        errors.push(`${String(obj.toolName ?? "tool")}: ${out.error}`);
+      }
+    }
+    for (const v of Object.values(obj)) walk(v);
+  };
+  walk(detail);
+  return errors;
+}
+
 /** Flatten a message's content to plain text (drops non-text parts). */
 export function contentText(content: ChatMessage["content"]): string {
   if (typeof content === "string") return content;
